@@ -1,6 +1,9 @@
 __author__ = 'Rob Gaunt (robgaunt@gmail.com)'
-# updated by Neal 20260329 - add implemention of OSC messages azimuth_lower_limit,  azimuth_upper_limit, limit_reset
+# updated by Neal 20260329 - add implementation of OSC messages azimuth_lower_limit,  azimuth_upper_limit, limit_reset
+# updated by Neal 20261215 - Kinect add implementation of OSC messages raw_elevation_direct, raw_azimuth_direct180
+# updated by Neal 20261226 - add enable_direct, which selects which set of positioning endpoints is active
 
+import functools
 import logging
 import math
 
@@ -93,9 +96,16 @@ class Searchlight(object):
     self.config_store = config_store
     self.config = self.config_store.get_or_create_config_by_name(self.name)
 
-    # Add standard OSC callbacks.
+    # Which set of positioning endpoints is active: 0 for the standard set, 1 for the direct set.
+    # Kept in memory only, so it returns to 0 whenever the server starts.
+    self.direct_enabled = 0
+
+    # Add OSC callbacks.
     self.add_osc_callback('raw_elevation', self.osc_raw_elevation)
     self.add_osc_callback('raw_azimuth', self.osc_raw_azimuth)
+    self.add_osc_callback('raw_elevation_direct', self.osc_raw_elevation_direct)
+    self.add_osc_callback('raw_azimuth_direct180', self.osc_raw_azimuth_direct180)
+    self.add_osc_callback('enable_direct', self.osc_enable_direct)
     self.add_osc_callback('elevation_limit', self.osc_elevation_limit)
     self.add_osc_callback('azimuth_lower_limit', self.osc_azimuth_lower_limit)
     self.add_osc_callback('azimuth_upper_limit', self.osc_azimuth_upper_limit)
@@ -108,7 +118,7 @@ class Searchlight(object):
     self.mirror_positioning = mirror_positioning
 
     # The rest of the configuration parameters are optional.
-    # position and zero_psition are needed if you want to target a specific location.
+    # position and zero_position are needed if you want to target a specific location.
     if position:
       self.pos_lat, self.pos_lon = position
     if zero_position:
@@ -153,7 +163,7 @@ class Searchlight(object):
     """Aims the searchlight at given azimuth and elevation angle, relative to zero."""
     azimuth_degrees = azimuth * RADIANS_TO_DEGREES
     elevation_degrees = elevation * RADIANS_TO_DEGREES
-    logging.debug('target_angle: azimuth %s elevation %s', azimuth_degrees, elevation_degrees)
+    # logging.debug('target_angle: azimuth %s elevation %s', azimuth_degrees, elevation_degrees)
     if self.positioning_mode == POSITIONING_MODE_DIRECT:
       azimuth_degrees_min, azimuth_degrees_max = self.direct_positioning['azimuth_angle_bound']
       elevation_degrees_min, elevation_degrees_max = self.direct_positioning['elevation_angle_bound']      
@@ -200,7 +210,28 @@ class Searchlight(object):
       func(self, *message.getValues())
     return handler
 
+  def only_when_direct_enabled_is(required):
+    """Decorator for OSC handlers which are ignored unless self.direct_enabled == required.
+
+    Apply it below @unwrap_osc.
+    """
+    def decorator(func):
+      @functools.wraps(func)
+      def handler(self, *args):
+        if self.direct_enabled != required:
+          return
+        func(self, *args)
+      return handler
+    return decorator
+
   @unwrap_osc
+  def osc_enable_direct(self, value):
+    """Selects the active endpoints: 0 for the standard set (default), 1 for the direct set."""
+    assert value in (0, 1), 'Invalid osc_enable_direct value: %s' % value
+    self.direct_enabled = int(value)
+
+  @unwrap_osc
+  @only_when_direct_enabled_is(0)
   def osc_raw_elevation(self, value):
     assert 0 <= value and value <= 1, 'Invalid osc_raw_elevation value: %s' % value
     value = clamp_and_scale(
@@ -208,6 +239,7 @@ class Searchlight(object):
     self.motor_controller.go(ELEVATION_CHANNEL, value)
 
   @unwrap_osc
+  @only_when_direct_enabled_is(0)
   def osc_raw_azimuth(self, value):
     assert 0 <= value and value <= 1, 'Invalid osc_raw_azimuth value: %s' % value
     value = clamp_and_scale(
@@ -215,6 +247,26 @@ class Searchlight(object):
     self.motor_controller.go(AZIMUTH_CHANNEL, value)
 
   @unwrap_osc
+  @only_when_direct_enabled_is(1)
+  def osc_raw_elevation_direct(self, value):
+    assert 0 <= value and value <= 1, 'Invalid osc_raw_elevation value: %s' % value
+    value = clamp_and_scale(value, 0, 1, -1, 1)
+    # Clamp to the saved limits without scaling: values within the limits reach the motor unchanged.
+    value = max(self.config.elevation_lower_bound, min(value, self.config.elevation_upper_bound))
+    self.motor_controller.go(ELEVATION_CHANNEL, value)
+
+  @unwrap_osc
+  @only_when_direct_enabled_is(1)
+  def osc_raw_azimuth_direct180(self, value):
+    assert 0 <= value and value <= 1, 'Invalid osc_raw_azimuth value: %s' % value
+    # Scale to +/- 90 degrees from center
+    value = clamp_and_scale(value, 0, 1, -.5, .5) 
+    # Clamp to the saved limits without scaling: values within the limits reach the motor unchanged.
+    value = max(self.config.azimuth_lower_bound, min(value, self.config.azimuth_upper_bound))
+    self.motor_controller.go(AZIMUTH_CHANNEL, value)
+
+  @unwrap_osc
+  @only_when_direct_enabled_is(0)
   def osc_target_grid(self, y, x):
     assert 0 <= x and x <= 1, 'Invalid osc_target_grid x: %s' % x
     assert 0 <= y and y <= 1, 'Invalid osc_target_grid y: %s' % y
@@ -222,6 +274,7 @@ class Searchlight(object):
     self.target_position(self.last_target_lat, self.last_target_lon, self.last_elevation)
 
   @unwrap_osc
+  @only_when_direct_enabled_is(0)
   def osc_target_grid_elevation(self, elevation):
     assert 0 <= elevation and elevation <= 1, 'Invalid osc_target_grid_elevation: %s' % elevation
     self.last_elevation = elevation * MAX_ELEVATION
@@ -239,6 +292,7 @@ class Searchlight(object):
   def osc_azimuth_lower_limit(self, value):
     assert 0 <= value and value <= 1, 'Invalid osc_azimuth_lower_limit value: %s' % value
     value = clamp_and_scale(value, 0, 1, -1, 1)
+    # Don't set lower limit > upper limit
     if value > self.config.azimuth_upper_bound:
         value = self.config.azimuth_upper_bound
     self.motor_controller.go(AZIMUTH_CHANNEL, value)
@@ -249,6 +303,7 @@ class Searchlight(object):
   def osc_azimuth_upper_limit(self, value):
     assert 0 <= value and value <= 1, 'Invalid osc_azimuth_upper_limit value: %s' % value
     value = clamp_and_scale(value, 0, 1, -1, 1)
+    # Don't set upper limit < lower limit
     if value < self.config.azimuth_lower_bound:
         value = self.config.azimuth_lower_bound
     self.motor_controller.go(AZIMUTH_CHANNEL, value)
@@ -273,10 +328,12 @@ class Searchlight(object):
     self.target_angle(azimuth_angle, elevation_angle)
 
   @unwrap_osc
+  @only_when_direct_enabled_is(0)
   def osc_draw_grid(self, x, y):
     self._osc_draw_grid(x, y)
 
   @unwrap_osc
+  @only_when_direct_enabled_is(0)
   def osc_draw_grid_yx(self, y, x):
     self._osc_draw_grid(x, y)
 
